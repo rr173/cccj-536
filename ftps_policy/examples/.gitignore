@@ -1,0 +1,6 @@
+# Generated demo PKI, runtime stores and config from make_demo_pki.py
+pki/
+store/
+station.generated.json
+__pycache__/
+*.pyc
