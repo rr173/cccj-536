@@ -31,6 +31,11 @@ def ingest_account(config, state, backend_name):
         for vpath, size in sess.walk_files():
             checked += 1
             rec = state.get(vpath)
+            # BPS-derived products are virtual: their bytes are streamed
+            # from the pinned patch + immutable base, never stored as a
+            # whole image, and nothing was pushed to the backend.
+            if rec is not None and rec.kind == "bps":
+                continue
             local = state.spool_path(vpath)
             if rec is not None and os.path.exists(local) and \
                     os.path.getsize(local) >= rec.confirmed:

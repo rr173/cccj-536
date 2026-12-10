@@ -71,21 +71,29 @@ def dirs_of(vpath):
 
 
 class FileRecord:
-    __slots__ = ("kind", "confirmed")
+    __slots__ = ("kind", "confirmed", "info")
 
-    def __init__(self, kind, confirmed=0):
-        assert kind in ("part", "product")
+    def __init__(self, kind, confirmed=0, info=None):
+        assert kind in ("part", "product", "bps")
         self.kind = kind
         # Products keep the full length for quick sanity checks; it is also
-        # what RETR streams back.
+        # what RETR streams back.  For a "bps" record it is the header
+        # target size of the virtual generated image.
         self.confirmed = int(confirmed)
+        # Optional descriptor for derived (BPS) products:
+        # {"id", "base": "/base.bin", "pin": "bps/<acct>/pins/<id>.patch",
+        #  "source_crc", "target_crc", "patch_crc"}
+        self.info = dict(info) if info else None
 
     def to_json(self):
-        return {"kind": self.kind, "confirmed": self.confirmed}
+        obj = {"kind": self.kind, "confirmed": self.confirmed}
+        if self.info:
+            obj["bps"] = self.info
+        return obj
 
     @classmethod
     def from_json(cls, obj):
-        return cls(obj["kind"], obj.get("confirmed", 0))
+        return cls(obj["kind"], obj.get("confirmed", 0), obj.get("bps"))
 
 
 class AccountState:
@@ -93,6 +101,7 @@ class AccountState:
 
     def __init__(self, work_dir, account):
         self.account = account
+        self.work_dir = work_dir
         self.state_dir = os.path.join(work_dir, "state")
         self.spool_root = os.path.join(work_dir, "spool", account)
         self.state_path = os.path.join(self.state_dir, account + ".json")
@@ -159,6 +168,16 @@ class AccountState:
         rec = self.files.pop(src)
         self.files[dst] = FileRecord("product", length if rec.kind == "part"
                                     else rec.confirmed)
+        self.save()
+
+    def publish_bps(self, dst, target_size, info):
+        """Commit a BPS-derived virtual product (I/O loop thread only).
+
+        The target bytes are never materialised: the record points at the
+        pinned patch blob and the immutable base product, and the image is
+        streamed through :mod:`ftpswitch.bps` on SIZE/RETR.
+        """
+        self.files[dst] = FileRecord("bps", target_size, info=info)
         self.save()
 
     # --- spool filesystem mapping --------------------------------------

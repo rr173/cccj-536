@@ -278,43 +278,79 @@ class Router:
 def _run_job(job, backend, account, result_queue, account_lock):
     """Blocking job body.  Always posts the job back with a result."""
     try:
-        with account_lock:
-            with BackendSession(backend, account) as sess:
-                if job.kind in ("upload_part", "migrate_file"):
-                    sess.ensure_dirs(dirs_of(job.vpath))
-                    if job.kind == "upload_part":
-                        # Authoritative spool: reconcile the backend prefix
-                        # before resuming.
-                        sess.upload(job.local_path, job.vpath, job.offset,
-                                    reconcile=True)
+        if job.kind == "bps_publish":
+            # Purely local CPU/disk work: parse + verify the BPS patch and
+            # stream the target CRC without materialising the (possibly
+            # multi-GiB) image.  It never touches a backend, so it must not
+            # be blocked by the per-account backend lock or a dead station.
+            from . import bps as bps_mod
+            extra = job.extra
+            pin_abs = extra["pin_abs"]
+            patch_spool = extra["patch_spool"]
+            os.makedirs(os.path.dirname(pin_abs), exist_ok=True)
+            tmp_pin = pin_abs + ".tmp"
+            with open(patch_spool, "rb") as src, \
+                    open(tmp_pin, "wb") as dst:
+                while True:
+                    chunk = src.read(1 << 20)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                dst.flush()
+                os.fsync(dst.fileno())
+            os.replace(tmp_pin, pin_abs)
+            info = bps_mod.verify_publish(extra["base_spool"], pin_abs)
+            info["pin"] = extra["pin_rel"]
+            info["id"] = extra["pin_id"]
+            info["base"] = extra["base_vpath"]
+            job.result = info
+        else:
+            with account_lock:
+                with BackendSession(backend, account) as sess:
+                    if job.kind in ("upload_part", "migrate_file"):
+                        sess.ensure_dirs(dirs_of(job.vpath))
+                        if job.kind == "upload_part":
+                            # Authoritative spool: reconcile the backend prefix
+                            # before resuming.
+                            sess.upload(job.local_path, job.vpath, job.offset,
+                                        reconcile=True)
+                        else:
+                            # Full copy of the confirmed prefix / product,
+                            # capped at the length known at cutover so an
+                            # in-flight segment cannot leak into the new
+                            # station.
+                            sess.upload(job.local_path, job.vpath, 0,
+                                        limit=job.extra["length"])
+                            _verify_length(sess, job.vpath,
+                                           job.extra["length"])
+                    elif job.kind == "rename":
+                        sess.ensure_dirs(dirs_of(job.dst))
+                        sess.rename(job.vpath, job.dst)
+                    elif job.kind == "fetch":
+                        os.makedirs(os.path.dirname(job.local_path),
+                                    exist_ok=True)
+                        sess.download(job.vpath, job.local_path)
+                    elif job.kind == "ping":
+                        sess.ping()
                     else:
-                        # Full copy of the confirmed prefix / product,
-                        # capped at the length known at cutover so an
-                        # in-flight segment cannot leak into the new
-                        # station.
-                        sess.upload(job.local_path, job.vpath, 0,
-                                    limit=job.extra["length"])
-                        _verify_length(sess, job.vpath,
-                                       job.extra["length"])
-                elif job.kind == "rename":
-                    sess.ensure_dirs(dirs_of(job.dst))
-                    sess.rename(job.vpath, job.dst)
-                elif job.kind == "fetch":
-                    os.makedirs(os.path.dirname(job.local_path),
-                                exist_ok=True)
-                    sess.download(job.vpath, job.local_path)
-                elif job.kind == "ping":
-                    sess.ping()
-                else:
-                    raise BackendError(
-                        f"unknown job kind {job.kind!r}"
-                    )
+                        raise BackendError(
+                            f"unknown job kind {job.kind!r}"
+                        )
     except Exception as err:  # noqa: BLE001 - reported, not raised
         job.error = err
         log.warning("backend job %s %s on %r failed: %s",
                     job.kind, job.vpath, backend.name, err)
+        # Clean up a half-written pin so failed publishes leave no temp
+        # allocation behind.
+        if job.kind == "bps_publish":
+            tmp = job.extra.get("pin_abs") + ".tmp"
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
     else:
-        job.result = backend.name
+        job.result = getattr(job, "result", None) or backend.name
     result_queue.put(job)
 
 

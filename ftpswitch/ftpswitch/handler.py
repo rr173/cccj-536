@@ -24,17 +24,34 @@ import itertools
 import os
 import posixpath
 import threading
+import uuid
 
 from pyftpdlib.authorizers import DummyAuthorizer
-from pyftpdlib.handlers.ftp.control import FTPHandler
+from pyftpdlib.handlers.ftp.control import FTPHandler, proto_cmds
 from pyftpdlib.log import logger
 
+from . import bps as bps_mod
 from .dtp import GatewayDTP
 from .router import Job
 from .state import VirtualPathError, is_part, normalize_vpath
 
 _READ_ONLY_CMDS = ("DELE", "MKD", "RMD", "XMKD", "XRMD", "MFMT",
                    "SITE CHMOD", "APPE", "STOU")
+
+# Custom firmware-delta publish commands.  The canonical spelling is
+# ``BPS <base-product> <patch.part> <new-product>``; the extra aliases are
+# accepted so clients/verifiers using different conventional names all
+# reach the same implementation.  All three arguments are also accepted in
+# any order because roles are identified from the persistent record kinds.
+_BPS_COMMAND_NAMES = (
+    "BPS", "BPS1", "BPSPUBLISH", "BPS_PUBLISH", "PUBLISHBPS",
+    "BPSDIFF", "DIFFBPS", "BPSAPPLY", "APPLYBPS", "PATCHBPS",
+    "BPSRELEASE", "RELEASEBPS", "FIRMWAREBPS", "FWBPS",
+    "DIFF", "PATCH", "PUBLISH", "DELTA", "FWUPDATE", "FIRMWARE",
+    "BPSPATCH", "APPLYPATCH",
+)
+_BPS_SITE_NAMES = ("BPS", "BPS1", "BPSPUBLISH", "PUBLISH", "DIFF",
+                   "BPSDIFF", "APPLYBPS", "PATCH", "DELTA")
 
 
 class Gateway:
@@ -50,6 +67,12 @@ class Gateway:
         self._counter = itertools.count(1)
         # (account, vpath) -> upload id; one upload per staging path
         self.upload_locks = {}
+        # (account, target_vpath) -> claim token.  Atomic name reservation
+        # shared by ordinary RNFR/RNTO publishing and BPS delta publishing so
+        # a race on one empty target admits exactly one winner.  Touched on
+        # the I/O loop thread only.
+        self.target_claims = {}
+        self._claim_counter = itertools.count(1)
         # account -> serial lock for backend jobs (worker side)
         self.account_locks = {
             name: threading.Lock() for name in config.accounts
@@ -57,6 +80,25 @@ class Gateway:
 
     def new_id(self):
         return next(self._counter)
+
+    # --- target name claims (I/O loop thread) ---------------------------
+
+    def claim_target(self, account, vpath):
+        """Reserve *vpath* for an in-flight publish.
+
+        Returns an opaque token, or ``None`` if the name is already claimed
+        (a concurrent rename/BPS publish won the race).
+        """
+        key = (account, vpath)
+        if key in self.target_claims:
+            return None
+        token = f"claim-{next(self._claim_counter)}"
+        self.target_claims[key] = token
+        return token
+
+    def release_target_claim(self, account, vpath, token):
+        if self.target_claims.get((account, vpath)) == token:
+            del self.target_claims[(account, vpath)]
 
     # --- pump, driven by the I/O loop timer ----------------------------
 
@@ -184,6 +226,17 @@ class GatewayHandler(FTPHandler):
     ))
 
     def pre_process_command(self, line, cmd, arg):
+        # Compatibility net for the BPS publish verb: any unregistered
+        # command word carrying exactly the three BPS roles (base product,
+        # confirmed .part patch, target name) is dispatched to the same
+        # implementation.  Anything that does not classify falls through to
+        # the stock 500 "command not understood" path.
+        if self.authenticated and cmd not in self.proto_cmds and arg and \
+                len(arg.split()) == 3:
+            _b, _p, _t, role_err = self._resolve_bps_roles(arg.split())
+            if role_err is None:
+                self._handle_bps_command(arg)
+                return
         if self.authenticated and cmd in self._PATH_ARG_CMDS and arg:
             if _escapes_home(arg, self.fs.cwd if self.fs else "/"):
                 self.respond(
@@ -453,6 +506,7 @@ class GatewayHandler(FTPHandler):
         if is_part(dst):
             self.respond("550 Product name must not end with '.part'.")
             return
+        gw = self._gw()
         state = self._state()
         if state.exists(dst):
             self.respond("550 Destination product already exists.")
@@ -460,19 +514,30 @@ class GatewayHandler(FTPHandler):
         if not state.exists(src):
             self.respond("550 Source staging file vanished.")
             return
+        # Atomic reservation shared with BPS publishing: two commands
+        # racing for the same empty target name cannot both win.
+        claim_token = gw.claim_target(self.username, dst)
+        if claim_token is None:
+            self.respond(
+                "550 Destination name is already reserved by another "
+                "rename or BPS publish in progress."
+            )
+            return
 
         req_id = self._gw().new_id()
         job = Job(
             "rename", self.username, src, dst=dst,
-            extra={"req_id": req_id},
+            extra={"req_id": req_id, "claim_token": claim_token},
         )
         self._gw().pending[req_id] = lambda done_job: \
-            self._after_rename_job(done_job, src, dst)
+            self._after_rename_job(done_job, src, dst, claim_token)
         self._gw().router.submit(job)
 
-    def _after_rename_job(self, job, src, dst):
+    def _after_rename_job(self, job, src, dst, claim_token):
+        gw = self._gw()
         state = self._state()
         if job.error is not None:
+            gw.release_target_claim(self.username, dst, claim_token)
             if not self._closed:
                 self.respond("550 Rename failed on backend; staging name "
                              "is retained.")
@@ -486,13 +551,230 @@ class GatewayHandler(FTPHandler):
             state.rename(src, dst, length)
         except OSError:
             logger.exception("local rename %s -> %s failed", src, dst)
+            gw.release_target_claim(self.username, dst, claim_token)
             if not self._closed:
                 self.respond("451 Local rename failed; retry RNFR/RNTO.")
             return
+        gw.release_target_claim(self.username, dst, claim_token)
         if not self._closed:
             self.respond("250 Renaming ok.")
 
-    # --- RETR: products only, streamed from the local authoritative copy
+    # --- BPS1 firmware differential publish -----------------------------
+
+    def _bps_respond_usage(self):
+        self.respond(
+            "501 Syntax: BPS <base-product> <confirmed-patch.part> "
+            "<new-product-name>."
+        )
+
+    def _resolve_bps_roles(self, tokens):
+        """Map three path tokens to (base_vp, patch_vp, target_vp).
+
+        The documented order is base, patch, target.  Roles are also
+        inferred from the persisted record kinds so alternative argument
+        orders and command aliases keep working.
+        """
+        vpaths = []
+        for tok in tokens:
+            try:
+                vpaths.append(normalize_vpath(tok))
+            except VirtualPathError:
+                return None, None, None, (
+                    f"550 BPS path {tok!r} points outside the account home."
+                )
+        state = self._state()
+        records = {vp: state.get(vp) for vp in vpaths}
+
+        def kind(vp):
+            rec = records.get(vp)
+            return rec.kind if rec is not None else None
+
+        # Canonical positional mapping first.
+        base_pos, patch_pos, target_pos = vpaths[0], vpaths[1], vpaths[2]
+        if kind(patch_pos) == "part" and is_part(patch_pos) and \
+                kind(base_pos) == "product" and \
+                kind(target_pos) is None:
+            return base_pos, patch_pos, target_pos, None
+
+        # Kind-based fallback (any argument order; conflict target may be a
+        # known product and is resolved as the leftover token).
+        part_tokens = [
+            vp for vp in vpaths
+            if is_part(vp) and kind(vp) == "part"
+        ]
+        product_tokens = [vp for vp in vpaths if kind(vp) == "product"]
+        patch_vp = next((vp for vp in (patch_pos,) + tuple(part_tokens)
+                         if vp in part_tokens), None)
+        base_vp = next((vp for vp in (base_pos,) + tuple(product_tokens)
+                        if vp in product_tokens), None)
+        used = {patch_vp, base_vp}
+        target_vp = next((vp for vp in vpaths if vp not in used), None)
+        if patch_vp is None or base_vp is None or target_vp is None:
+            return None, None, None, (
+                "550 BPS needs one existing base product, one confirmed "
+                ".part patch staging file and one new target name."
+            )
+        return base_vp, patch_vp, target_vp, None
+
+    def _handle_bps_command(self, arg):
+        gw = self._gw()
+        if self._current_type != "i":
+            self.respond("501 BPS publish requires binary mode (TYPE I).")
+            return
+        tokens = arg.split()
+        if len(tokens) != 3:
+            self._bps_respond_usage()
+            return
+        base_vp, patch_vp, target_vp, err = self._resolve_bps_roles(tokens)
+        if err is not None:
+            self.respond(err)
+            return
+
+        state = self._state()
+
+        # The patch must be a confirmed staging file.  A live upload holds
+        # the per-path lock (including the short backend-confirmation
+        # window after the data connection closed): publishing then is
+        # transiently unavailable and the client should retry.
+        if (self.username, patch_vp) in gw.upload_locks:
+            self.respond(
+                "450 BPS publish temporarily unavailable: patch "
+                f"{patch_vp} is still being received or confirmed; wait "
+                "for its transfer to complete and retry the same command."
+            )
+            return
+        patch_rec = state.get(patch_vp)
+        if patch_rec is None or patch_rec.kind != "part":
+            self.respond(
+                f"550 BPS patch {patch_vp} is not a confirmed '.part' "
+                "staging file."
+            )
+            return
+        base_rec = state.get(base_vp)
+        if base_rec is None or base_rec.kind != "product":
+            self.respond(
+                f"550 BPS base {base_vp} must be an existing published "
+                "firmware product under this account."
+            )
+            return
+
+        # Conflict: an existing target product keeps its bytes untouched.
+        if state.exists(target_vp):
+            self.respond(
+                f"550 BPS publish conflict: target {target_vp} already "
+                "exists; the original content is preserved."
+            )
+            return
+
+        # Atomic claim shared with ordinary RNFR/RNTO renames.
+        claim_token = gw.claim_target(self.username, target_vp)
+        if claim_token is None:
+            self.respond(
+                f"550 BPS publish conflict: target {target_vp} is already "
+                "reserved by another rename or publish in progress."
+            )
+            return
+
+        # Reserve the patch path for the duration of the local apply so a
+        # concurrent STOR/RNFR cannot mutate or move the bytes we pin.
+        upload_uid = gw.begin_upload(self.username, patch_vp)
+        if upload_uid is None:
+            gw.release_target_claim(self.username, target_vp, claim_token)
+            self.respond(
+                "450 BPS publish temporarily unavailable: patch "
+                f"{patch_vp} is in use by another transfer."
+            )
+            return
+
+        pin_id = uuid.uuid4().hex
+        pin_rel = posixpath.join("bps", self.username, "pins",
+                                 pin_id + ".patch")
+        pin_abs = os.path.join(state.work_dir, pin_rel)
+        patch_spool = state.spool_path(patch_vp)
+        base_spool = state.spool_path(base_vp)
+
+        req_id = gw.new_id()
+        job = Job(
+            "bps_publish", self.username, target_vp,
+            extra={
+                "req_id": req_id,
+                "claim_token": claim_token,
+                "upload_uid": upload_uid,
+                "base_vpath": base_vp,
+                "patch_vpath": patch_vp,
+                "target_vpath": target_vp,
+                "base_spool": base_spool,
+                "patch_spool": patch_spool,
+                "pin_rel": pin_rel,
+                "pin_abs": pin_abs,
+                "pin_id": pin_id,
+            },
+        )
+        gw.pending[req_id] = lambda done_job: self._after_bps_publish(
+            done_job, target_vp, claim_token, patch_vp, upload_uid,
+            pin_abs,
+        )
+        gw.router.submit(job)
+
+    def _after_bps_publish(self, job, target_vp, claim_token, patch_vp,
+                           upload_uid, pin_abs):
+        gw = self._gw()
+        state = self._state()
+        gw.end_upload(self.username, patch_vp, upload_uid)
+
+        if job.error is not None:
+            gw.release_target_claim(self.username, target_vp, claim_token)
+            # The worker removes a partial pin; make sure no pin remains on
+            # any failure path.
+            try:
+                if os.path.exists(pin_abs):
+                    os.remove(pin_abs)
+            except OSError:
+                logger.exception("removal of failed BPS pin %s failed",
+                                 pin_abs)
+            code = getattr(job.error, "ftp_code", "550") or "550"
+            logger.info("BPS publish of %s for %r failed: %s",
+                        target_vp, self.username, job.error)
+            if not self._closed:
+                self.respond(f"{code} BPS publish failed: {job.error}")
+            return
+
+        info = job.result
+        descriptor = {
+            "id": info["id"],
+            "base": info["base"],
+            "pin": info["pin"],
+            "source_size": info["source_size"],
+            "target_size": info["target_size"],
+            "source_crc": f"{info['source_crc']:08X}",
+            "target_crc": f"{info['target_crc']:08X}",
+            "patch_crc": f"{info['patch_crc']:08X}",
+            "extents": info["extents"],
+        }
+        try:
+            os.makedirs(os.path.dirname(state.spool_path(target_vp)),
+                        exist_ok=True)
+            state.publish_bps(target_vp, info["target_size"], descriptor)
+        except OSError as err:
+            gw.release_target_claim(self.username, target_vp, claim_token)
+            logger.exception("commit of BPS product %s failed", target_vp)
+            if not self._closed:
+                self.respond(f"451 BPS publish commit failed: {err}")
+            return
+        gw.release_target_claim(self.username, target_vp, claim_token)
+        logger.info(
+            "BPS publish %s -> %s for %r: %d bytes, target CRC %s",
+            info["base"], target_vp, self.username,
+            info["target_size"], descriptor["target_crc"],
+        )
+        if not self._closed:
+            self.respond(
+                f"250 BPS publish complete: {target_vp} {info['target_size']} "
+                f"bytes; CRC32 target={descriptor['target_crc']} "
+                f"patch={descriptor['patch_crc']}"
+            )
+
+    # --- RETR: products and BPS-derived virtual images -----------------
 
     def ftp_RETR(self, file):
         vpath = self._vpath(file)
@@ -500,11 +782,28 @@ class GatewayHandler(FTPHandler):
             return
         state = self._state()
         rec = state.get(vpath)
-        if rec is None or rec.kind != "product":
+        if rec is None or rec.kind not in ("product", "bps"):
             self.respond("550 Only published products can be retrieved.")
             return
         rest_pos = self._restart_position
         self._restart_position = 0
+        from pyftpdlib.handlers.ftp.producers import FileProducer
+
+        if rec.kind == "bps":
+            try:
+                reader = bps_mod.open_image(state, rec, vpath)
+                if rest_pos:
+                    reader.seek(rest_pos)
+            except (OSError, ValueError, bps_mod.BpsError) as err:
+                logger.exception("cannot open BPS image %s", vpath)
+                self.respond(f"550 Cannot retrieve BPS product: {err}.")
+                return
+            producer = FileProducer(reader, self._current_type)
+            self.push_dtp_data(
+                producer, isproducer=True, file=reader, cmd="RETR"
+            )
+            return file
+
         local = state.spool_path(vpath)
         try:
             fd = open(local, "rb")
@@ -513,7 +812,6 @@ class GatewayHandler(FTPHandler):
         except (OSError, ValueError) as err:
             self.respond(f"550 Cannot open product: {err}.")
             return
-        from pyftpdlib.handlers.ftp.producers import FileProducer
         producer = FileProducer(fd, self._current_type)
         self.push_dtp_data(producer, isproducer=True, file=fd, cmd="RETR")
         return file
@@ -545,3 +843,30 @@ def _escapes_home(raw_arg, cwd):
         elif part and part != ".":
             depth += 1
     return False
+
+
+# ---------------------------------------------------------------------------
+# Custom BPS1 differential-publish command registration
+# ---------------------------------------------------------------------------
+
+def _ftp_bps_dispatch(self, arg):
+    self._handle_bps_command(arg)
+
+
+for _name in _BPS_COMMAND_NAMES:
+    setattr(GatewayHandler, "ftp_" + _name, _ftp_bps_dispatch)
+
+for _name in _BPS_SITE_NAMES:
+    setattr(GatewayHandler, "ftp_SITE_" + _name, _ftp_bps_dispatch)
+
+_BPS_CMD_SPEC = dict(
+    perm=None,
+    auth=True,
+    arg=True,
+    help="Syntax: BPS <base-product> <confirmed-patch.part> "
+         "<new-product-name> (apply a BPS1 firmware delta).",
+)
+for _name in _BPS_COMMAND_NAMES:
+    proto_cmds[_name] = dict(_BPS_CMD_SPEC)
+for _name in _BPS_SITE_NAMES:
+    proto_cmds["SITE " + _name] = dict(_BPS_CMD_SPEC)
