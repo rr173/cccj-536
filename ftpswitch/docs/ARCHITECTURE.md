@@ -59,6 +59,8 @@
 | BPS 资源约束 | 2 GiB 目标不落整镜像：解析为操作片段，`RETR`/`REST` 流式求值；发布窗口网关+后端新增磁盘分配峰值 ≤ 64 MiB（代表轮实测 ≈ 0.1 MiB） |
 | BPS 失败 | 魔数/截断/越界/CRC 错误回 5xx 且目标不可见；补丁接收未确认回 `450`；目标已存在回 550 冲突且保留原内容；失败后同一控制连接可用、可用同一目标名重试 |
 | 目标名争用 | RNTO 改名与 BPS 发布共用 I/O 线程上的原子 claim；同一空目标只有一笔成功 |
+| 成品在线核验修复 | 管理接口 `POST /repair/<account>?path=<成品>&sha256=<清单摘要>`（`verify_only=1` 只核验）；对 spool 与两台后端分别报 `ok`/`mismatch`/`missing`/`error`；至少一份好副本才修复，且只有三份全部相符才 `complete` |
+| 修复原子性 | 回写走同目录临时文件 + 站内整文件回读复算 SHA-256 + 改名；失败保留原文件、绝不报完成；全坏时显式 `failed` 且同一进程可重试 |
 | 范围 | 仅被动模式 + 二进制（`TYPE I`）+ 预建目录下的普通文件；拒绝 DELE/MKD/APPE/STOU 等 |
 | 路径 | 显式拒绝越出账号家目录的 `..` 路径，而不是静默规范化回根 |
 
@@ -176,6 +178,72 @@ BPS 发布在同一位置 claim。命令处理在单 I/O 线程内无等待地�
 收 550；成功路径在状态提交（或改名本地落盘 + 状态更新）后释放 claim，失败路径
 也一定释放。
 
+## 普通成品的在线核验与修复
+
+### 它解决什么问题
+
+后端是两台互相独立的普通 pyftpdlib 文件站，盘上的成品可能在网关之外被等长
+改写：文件长度不变、FTP 照常回 `226`，既有的「长度对账」无法发现，验收机却会
+持续取到错误固件。需要一个不重启网关、不断控制连接的在线手段，按发布清单上的
+SHA-256 把三个副本（权威 spool、两台后端）逐个体检并自愈。
+
+### 命令与状态
+
+管理 HTTP（Bearer token）：
+
+```
+POST /repair/<account>?path=/board.bin&sha256=<64 位十六进制摘要>[&verify_only=1]
+GET  /repair/<op-id>
+POST /repair-stall?action=install|release|status&account=<acct>&path=<vpath>
+```
+
+`POST` 立即回 `202` 和操作 id；`GET` 轮询 `phase`：
+
+* `verifying`：正在对 spool（I/O 线程本地盘读取）与两台后端（工作线程
+  `SIZE` + 整文件 `RETR` 流式复算 SHA-256）做核验；
+* `repairing`：已找到至少一份好副本，正在重建 spool 或回写坏站；
+* `complete`：三个副本全部与给定摘要相符（`complete: true`）；
+* `verified`：`verify_only` 轮次的终态，不写任何字节，`complete` 仅在三份
+  本来就全对时为真；
+* `failed`（HTTP 409）：没有好副本，或某站回写失败；`error` 字段给出明确
+  原因，`replicas` 仍带每个副本的分类。
+
+每个副本分类：`ok`（长度与 SHA-256 均相符）、`mismatch`（存在但长度或摘要
+不符，等长损坏落在这一类）、`missing`（`SIZE` 回 550）、`error`（连接/协议
+失败）。
+
+### 流水线（全部经工作线程阻塞执行，结果回 I/O 线程推进状态机）
+
+1. I/O 线程做参数校验：账号存在、摘要合法、目标是状态里已有的**普通
+   product**（`part` 与 BPS 派生成品不在此接口范围）、同一目标没有在途的
+   另一笔修复。
+2. 先在 I/O 线程核验本地 spool（纯磁盘、有界读取），再给每台后端各发一笔
+   `repair_product` 作业。修复作业用 `submit_repair` 钉到指定站点，绕开
+   迁移挂起与每账号后端串行锁——暂停的修复连接因此不阻塞该账号的任何普通
+   流量，不同账号本来就完全并行。
+3. 三份结果齐了后判定：没有任何 `ok` 副本 → 显式 `failed`，所有现有文件
+   原样保留，运维补种一份好副本后在同一进程重试即可。
+4. 有好副本但 spool 是坏的：先从任一好后端把成品下载到 `*.repair` 临时
+   文件，复算长度与摘要通过后 `os.replace` 原子换上权威 spool。
+5. spool 就绪后，给每个非 `ok` 的后端发回写作业：
+   `BackendSession.atomic_upload` 在**同一目录**用唯一名 `.repair-<uuid>.tmp`
+   `STOR`，收完站内再整文件 `RETR` 复算 SHA-256，通过才 `RNFR/RNTO` 改名
+   覆盖目标；任一步失败都删除临时文件并保留目标原内容，错误向上抛成操作
+   失败。最后还会再 `check_file` 复核一次。
+6. 终判前 I/O 线程对 spool 再做一次 SHA-256 兜底复算；只有三个副本全部
+   `ok` 才落 `complete`。回写失败的操作终态是 `failed` 而不是 `complete`，
+   已验证通过的副本全程未被触碰，仍可正常 `RETR`/`REST`。
+
+### 为什么暂停回写不影响其他业务
+
+演练闸门 `RepairGate` 装在路由器上，按 `(account, vpath)` 键控。回写作业在
+后端收下 `STOR` 命令之后、写出第一个载荷字节之前在闸门的 `Event` 上等待，
+`waiting` 计数让管理接口的 `action=status` 能准确报出 `paused`。被暂停的
+只是这一条修复数据连接所在的工作线程：它不持每账号后端锁、不占 I/O 线程，
+网关仍在同一进程里接受并处理其他控制连接上的 `REST`/`STOR` 分段上传、
+`RNFR/RNTO` 发布与 `RETR` 取件。`release` 后载荷继续走同一条连接，站点
+最终回一次 `226`，两台后端随后都持有正确字节。
+
 ## 运维
 
 ```bash
@@ -190,6 +258,13 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 # 总览 / 热重载路由表（也可 SIGHUP）
 curl -s -H "Authorization: Bearer $TOKEN" http://gateway:8021/status
 curl -s -X POST -H "Authorization: Bearer $TOKEN" http://gateway:8021/reload
+
+# 普通成品在线核验/修复（轮询 /repair/<id> 直到 complete/failed）
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+  "http://gateway:8021/repair/long?path=/board.bin&sha256=$SHA"
+# 只核验、不写：
+curl -s -X POST -H "Authorization: Bearer $TOKEN" \
+  "http://gateway:8021/repair/long?path=/board.bin&sha256=$SHA&verify_only=1"
 ```
 
 路由热重载只接受「账号集合不变、后端集合不变」的路由变更；新增账号/后端需要重启。
@@ -203,6 +278,9 @@ python -I test_migration.py     # 并发零失败 + 暂停上传跨切换 + 旧�
 python -I test_reliability.py   # 后端故障回滚 / 重启持久化 / 重载压力
 python -I test_bps_release.py   # BPS1 四操作/CRC 负例/450/冲突/竞态/重启
                                 # + 8MiB→2GiB 代表轮与 64MiB 磁盘峰值
+python -I test_repair.py        # 在线核验修复：ok/missing/mismatch 分类、
+                                # 全坏显式失败、同进程重试、spool 重建、
+                                # 暂停回写下并发业务不中断、回写失败不误报
 ```
 
 测试用独立 OS 进程 + 独立存储目录等价模拟四个独立容器（本机无容器运行时）；

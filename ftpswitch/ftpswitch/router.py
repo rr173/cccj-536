@@ -38,6 +38,44 @@ MIGRATING = "migrating"
 MIGRATED = "migrated"
 
 
+class RepairGate:
+    """A pause point for the on-site repair drill.
+
+    The repair worker waits on the gate *after* the target station
+    accepted the repair ``STOR`` and *before* any payload byte is sent, so
+    exactly that one data connection is suspended.  ``waiting`` is set
+    while a worker is blocked on the gate, which lets the drill wait for
+    the paused state before exercising other traffic.  All state here is
+    touched under the gate's own lock; the gate itself is installed and
+    removed on the I/O loop thread.
+    """
+
+    def __init__(self):
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self.waiting = 0
+        self.armed = True
+
+    def wait_if_armed(self):
+        if self._event.is_set():
+            return
+        with self._lock:
+            self.waiting += 1
+        try:
+            self._event.wait()
+        finally:
+            with self._lock:
+                self.waiting -= 1
+
+    def release(self):
+        self.armed = False
+        self._event.set()
+
+    def is_paused(self):
+        with self._lock:
+            return self.waiting > 0
+
+
 class Job:
     """A unit of backend work executed by a worker thread."""
 
@@ -71,6 +109,12 @@ class Router:
         # migration bookkeeping, touched on I/O loop thread only
         self._migrate_plan = {}
         self._migrate_generation = 0
+        # Drill hooks: (account, vpath) -> threading.Event.  When present,
+        # the repair worker pauses on it after the station accepted the
+        # repair STOR but before sending payload bytes.  Only the pinned
+        # repair data connection blocks; every other session/connection
+        # (including other transfers to the same station) stays live.
+        self.repair_gates = {}
         # serialize backend jobs for the same account (different accounts
         # still run fully in parallel)
         self.account_locks = {
@@ -128,6 +172,36 @@ class Router:
         """
         self._dispatch(job, backend_name)
         return "submitted"
+
+    def submit_repair(self, job, backend_name):
+        """Pin a verify/repair job to one station.
+
+        Repair is an operator-driven maintenance action that deliberately
+        targets a named station (either one, not only the routed one), so
+        it bypasses the migration hold and the per-account job lock: a
+        paused repair transfer must never block ordinary client work.
+        """
+        self._dispatch(job, backend_name)
+        return "submitted"
+
+    # --- repair drill gates (I/O loop thread) --------------------------
+
+    def install_repair_gate(self, account_name, vpath):
+        """Arm a pause point for the next repair write of this target."""
+        self.repair_gates[(account_name, vpath)] = RepairGate()
+
+    def release_repair_gate(self, account_name, vpath):
+        """Release a paused repair connection (and remove the gate)."""
+        gate = self.repair_gates.pop((account_name, vpath), None)
+        if gate is not None:
+            gate.release()
+
+    def repair_gate(self, account_name, vpath):
+        return self.repair_gates.get((account_name, vpath))
+
+    def repair_gate_paused(self, account_name, vpath):
+        gate = self.repair_gates.get((account_name, vpath))
+        return gate is not None and gate.is_paused()
 
     def _dispatch(self, job, backend_name):
         backend = self.config.backends[backend_name]
@@ -304,6 +378,14 @@ def _run_job(job, backend, account, result_queue, account_lock):
             info["id"] = extra["pin_id"]
             info["base"] = extra["base_vpath"]
             job.result = info
+        elif job.kind == "repair_product":
+            # Operator-driven verification/repair against one explicitly
+            # named station.  Runs outside the per-account backend lock on
+            # purpose: a repair transfer paused on its drill gate must not
+            # hold up any ordinary client traffic for this account.
+            from . import repair as repair_mod
+            repair_mod.run_station_step(job, backend, account,
+                                        result_gate=job.extra.get("gate"))
         else:
             with account_lock:
                 with BackendSession(backend, account) as sess:

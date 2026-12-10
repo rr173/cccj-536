@@ -9,8 +9,13 @@ affects jobs explicitly routed to it.
 
 from __future__ import annotations
 
+import hashlib
 import ftplib
 import io
+import os
+import uuid
+
+from .state import dirs_of
 
 
 class BackendError(Exception):
@@ -141,6 +146,113 @@ class BackendSession:
         except ftplib.Error as err:
             raise BackendError(f"RNFR/RNTO {src} -> {dst} failed: {err}",
                                _code(err)) from err
+
+    def check_file(self, vpath, expected_size, expected_sha256):
+        """Classify the backend's copy of *vpath*.
+
+        Returns a status string:
+
+        * ``"missing"``  -- the station does not hold the file (SIZE fails);
+        * ``"mismatch"`` -- present but the length or SHA-256 differs;
+        * ``"ok"``       -- length and SHA-256 both match.
+
+        Any other protocol failure (connection loss, ...) raises
+        :class:`BackendError` so callers can distinguish "verified bad"
+        from "could not verify".
+        """
+        try:
+            actual_size = self.ftp.size(vpath)
+        except ftplib.error_perm as err:
+            if _code(err) == 550:
+                return "missing"
+            raise BackendError(f"SIZE {vpath} failed: {err}",
+                               _code(err)) from err
+        except ftplib.Error as err:
+            raise BackendError(f"SIZE {vpath} failed: {err}",
+                               _code(err)) from err
+        if actual_size != expected_size:
+            return "mismatch"
+        digest = hashlib.sha256()
+        try:
+            self.ftp.retrbinary(
+                f"RETR {vpath}",
+                lambda chunk: digest.update(chunk),
+            )
+        except ftplib.Error as err:
+            raise BackendError(f"RETR {vpath} failed: {err}",
+                               _code(err)) from err
+        if digest.hexdigest() != expected_sha256.lower():
+            return "mismatch"
+        return "ok"
+
+    def atomic_upload(self, local_path, vpath, expected_sha256,
+                      stall=None):
+        """Replace the backend's *vpath* with *local_path* atomically.
+
+        The bytes are streamed to a unique temporary path in the same
+        directory (using the same FTP session), hash-verified on the
+        station via a full re-RETR, and only then renamed over the target.
+        An existing target is therefore either fully intact or fully
+        replaced -- never left half-written -- and a failed write never
+        reports success.
+
+        *stall*, when provided, is a zero-argument callback invoked after
+        the station accepted the ``STOR`` command but before any payload
+        byte is sent.  It is used by the on-site verification drill to
+        pause exactly the repair data connection while other sessions keep
+        receiving service.
+        """
+        directory = os.path.dirname(vpath) or "/"
+        tmp_vpath = (directory.rstrip("/") + "/.repair-" +
+                     uuid.uuid4().hex + ".tmp")
+        try:
+            self.ensure_dirs(dirs_of(vpath))
+            with open(local_path, "rb") as fh:
+                conn = self.ftp.transfercmd(f"STOR {tmp_vpath}")
+                try:
+                    if stall is not None:
+                        stall()
+                    while True:
+                        chunk = fh.read(1 << 20)
+                        if not chunk:
+                            break
+                        conn.sendall(chunk)
+                finally:
+                    conn.close()
+                # Must receive the station's final 226 before continuing.
+                self.ftp.voidresp()
+            # Verify the station really holds the repaired bytes before
+            # making them visible under the product name.
+            actual_size = self.size(tmp_vpath)
+            if actual_size != os.path.getsize(local_path):
+                raise BackendError(
+                    f"repair upload length mismatch on {vpath}: station "
+                    f"holds {actual_size} bytes"
+                )
+            digest = hashlib.sha256()
+            self.ftp.retrbinary(
+                f"RETR {tmp_vpath}",
+                lambda chunk: digest.update(chunk),
+            )
+            if digest.hexdigest() != expected_sha256.lower():
+                raise BackendError(
+                    f"repair upload hash mismatch on {vpath}: station "
+                    f"holds {digest.hexdigest()}"
+                )
+            self.ftp.rename(tmp_vpath, vpath)
+        except (ftplib.Error, OSError) as err:
+            # Best-effort cleanup of the temporary upload; the target path
+            # itself was never touched.
+            try:
+                self.ftp.delete(tmp_vpath)
+            except Exception:  # noqa: BLE001
+                pass
+            if isinstance(err, BackendError):
+                raise
+            raise BackendError(
+                f"repair STOR/RENAME for {vpath} failed: {err}",
+                _code(err) if isinstance(err, ftplib.Error) else None,
+            ) from err
 
     def walk_files(self):
         """Recursively list every regular file in the backend home.

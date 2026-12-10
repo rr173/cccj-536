@@ -57,10 +57,11 @@ _BPS_SITE_NAMES = ("BPS", "BPS1", "BPSPUBLISH", "PUBLISH", "DIFF",
 class Gateway:
     """Process-wide glue object shared by all control sessions."""
 
-    def __init__(self, config, states, router):
+    def __init__(self, config, states, router, repairs=None):
         self.config = config
         self.states = states
         self.router = router
+        self.repairs = repairs
         self.result_queue = router.result_queue
         # req_id -> callback(job); only touched on the I/O loop thread
         self.pending = {}
@@ -114,6 +115,10 @@ class Gateway:
                 self.router.note_migrate_result(
                     job, job.error is None, job.error
                 )
+                continue
+            if job.kind == "repair_product":
+                if self.repairs is not None:
+                    self.repairs.on_station_result(job)
                 continue
             callback = self.pending.pop(job.extra.get("req_id"), None)
             if callback is not None:

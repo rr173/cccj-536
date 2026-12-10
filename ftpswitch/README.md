@@ -10,17 +10,20 @@ FTP 入口。采集仪始终连同一个对外地址、用原有账号登录；�
 ftpswitch/
   config.py         配置加载（仅路由表支持热重载）
   state.py          每账号持久状态：确认前缀 / 成品，原子写
-  backend.py        工作线程用的阻塞式后端 FTP 客户端（含前缀对账自愈）
+  backend.py        工作线程用的阻塞式后端 FTP 客户端（含前缀对账自愈、
+                    SHA-256 核验与原子修复回写）
   router.py         路由表、迁移状态机（routed→migrating→migrated）、作业泵
+  repair.py         普通成品的在线核验与修复（spool + 两台文件站三方对账）
   bps.py            BPS1 差分解析/校验与流式虚拟目标镜像（四种操作、CRC32）
   mailbox.py        跨线程投递到 I/O 循环的自管道（避免破坏调度堆）
   dtp.py            数据通道：226 延迟到后端确认之后
   handler.py        FTP 协议解释器：REST/STOR/SIZE/RNFR/RNTO/RETR/BPS 发布语义
   ingest.py         启动时把当前后端的确认文件拉进权威 spool
-  admin.py          本地管理 HTTP：迁移 / 状态 / 热重载
+  admin.py          本地管理 HTTP：迁移 / 状态 / 热重载 / 在线核验修复
   server.py         网关进程入口
   backend_server.py 普通后端文件站进程入口
-tests/              语义、迁移、韧性、BPS 发布四套验收（独立进程+独立存储）
+tests/              语义、迁移、韧性、BPS 发布、在线核验修复五套验收
+                    （独立进程+独立存储）
 deploy/             四容器 Dockerfile / docker-compose.yml / 示例配置
 docs/ARCHITECTURE.md 设计与运维说明
 ```
@@ -66,6 +69,39 @@ BPS <同一账号下的普通固件成品> <已确认上传的 *.part 补丁> <�
   个空目标时只有一笔成功，失败者收 550。补丁仍在接收/后端确认窗口内时发布回
   `450` 暂不可用；目标名已有成品时回 550 冲突并保留原内容。
 
+## 普通成品的在线核验与修复
+
+文件站仍能取回「原版」`board.bin`，但经网关取到的副本有一段字节不同、长度
+却一样，FTP 还正常回 `226`——这类等长损坏单靠长度对账发现不了。运维用采集
+账号、成品路径和发布清单上的 SHA-256 触发一次在线核验/修复（管理 HTTP，
+全程不重启进程、不断控制连接）：
+
+```
+POST /repair/<account>?path=/board.bin&sha256=<清单上的 64 位十六进制摘要>
+     （加 &verify_only=1 只核验、不写任何字节）
+GET  /repair/<op-id>          # 轮询 phase：verifying/repairing/complete/
+                              # verified/failed（failed 回 HTTP 409）
+```
+
+网关分别核验**权威 spool、网关侧两台后端文件站**三个副本，逐个报告
+`ok` / `mismatch`（长度或 SHA-256 不符，含等长损坏）/ `missing` /
+`error`（站点不可达）。
+
+* 至少一份副本与给定摘要相符才会修复；这份好副本先在需要时重建权威 spool，
+  再把每个坏站经「同目录临时文件 STOR → 站内整文件回读复算 SHA-256 →
+  RNFR/RNTO 原子改名」覆盖，现有文件要么完整、要么被整体替换，绝不会出现
+  写了一半的成品。
+* 只有**两台后端与 spool 都与给定校验值相符**才报告 `complete`；三份都不
+  通过时回明确的 `failed`，已有文件原样保留，可在同一进程内用同样参数重试。
+* 回写失败绝不报修复完成：已核验通过的副本（spool、另一台站）仍可正常
+  `RETR`（含 `REST` 续读），坏站原文件不动，站点恢复后重试即可收尾。
+* 修复作业绕开每账号后端串行锁、独立成线程；现场演练可用
+  `POST /repair-stall?action=install&account=<acct>&path=<vpath>` 让修复
+  数据连接在站点收下 `STOR` 之后、发出任何载荷字节之前暂停（`action=status`
+  可查 `paused`，`action=release` 放行）。暂停期间该账号其他连接上的合法
+  分段上传、成品发布与取件照常完成；放行后两台站都持有正确字节，网关与
+  原有控制连接保持在线。
+
 ## 运行测试
 
 ```bash
@@ -74,6 +110,8 @@ python -I test_semantics.py     # 协议语义与负例（含 REST4→350、STOR
 python -I test_migration.py     # 并发零失败 + 暂停上传跨切换 + 旧站关停
 python -I test_reliability.py   # 后端故障回滚 / 重启持久化 / 重载压力
 python -I test_bps_release.py   # BPS1 四操作/负例/竞态/重启 + 8MiB→2GiB、64MiB 磁盘上限
+python -I test_repair.py        # 在线核验修复：三方对账/全坏显式失败/同进程重试/
+                                # 暂停回写下业务不中断/回写失败不误报完成
 ```
 
 容器部署见 `deploy/docker-compose.yml`，设计细节见 `docs/ARCHITECTURE.md`。

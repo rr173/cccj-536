@@ -29,6 +29,7 @@ from .config import Config
 from .handler import Gateway, GatewayHandler, build_authorizer
 from .ingest import ingest_account
 from .mailbox import LoopMailbox
+from .repair import RepairManager
 from .router import Router
 from .state import AccountState
 
@@ -54,7 +55,8 @@ def run(config_path):
         backend_name = router.backend_for(name)
         ingest_account(config, states[name], backend_name)
 
-    gateway = Gateway(config, states, router)
+    repairs = RepairManager(config, states, router)
+    gateway = Gateway(config, states, router, repairs=repairs)
 
     authorizer = build_authorizer(config)
     GatewayHandler.authorizer = authorizer
@@ -72,7 +74,7 @@ def run(config_path):
 
     loop = server.ioloop
     mailbox = LoopMailbox(loop)
-    admin = AdminServer(config, gateway, loop, mailbox)
+    admin = AdminServer(config, gateway, loop, mailbox, repairs=repairs)
     admin.start()
 
     pump = loop.call_every(0.05, gateway.pump_results)
