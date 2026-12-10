@@ -1,0 +1,33 @@
+{
+  "listen": {
+    "host": "0.0.0.0",
+    "port": 2121,
+    "passive_ports": [21100, 21200],
+    "masquerade_address": null
+  },
+  "admin": {
+    "host": "0.0.0.0",
+    "port": 8021,
+    "token": "CHANGE-ME-ADMIN-TOKEN",
+    "poll_timeout": 300
+  },
+  "work_dir": "/var/lib/ftpswitch",
+  "backends": {
+    "old": {"host": "backend-old", "port": 2101, "timeout": 30},
+    "new": {"host": "backend-new", "port": 2102, "timeout": 30}
+  },
+  "accounts": {
+    "long": {
+      "password": "pw-long",
+      "backend": "old",
+      "backend_user": "long",
+      "backend_password": "pw-long"
+    },
+    "short": {
+      "password": "pw-short",
+      "backend": "new",
+      "backend_user": "short",
+      "backend_password": "pw-short"
+    }
+  }
+}
